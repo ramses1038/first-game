@@ -493,9 +493,8 @@ function interact() {
     if (h && onIt) {
       const r = combine(h, onIt);
       if (r.err) return fail(r.err);
-      // 작업대 위 물건에 접시가 있으면 결과를 작업대에 두고, 아니면 손에 든다
-      if (onIt.k === 'dish' && onIt.plate) { t.item = r.item; P.hold = null; SFX.place(); }
-      else { P.hold = r.item; t.item = null; SFX.pick(); }
+      // 작업대에서 합치면 결과는 항상 작업대 위에 남는다
+      t.item = r.item; P.hold = null; SFX.place();
     }
     return;
   }
