@@ -123,7 +123,7 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; }
             <ol class="steps">
               <li>상자에서 <b>빵</b>과 <b>고기</b>를 꺼내요</li>
               <li>고기를 <b>그릴</b>에 올려 구워요. 너무 오래 두면 타요</li>
-              <li><b>접시</b>에 빵과 구운 고기를 담아요</li>
+              <li>빵, 구운 고기, <b>접시</b>를 순서 상관없이 합쳐요</li>
               <li>기다리는 손님의 <b>테이블</b>에 가져다줘요</li>
             </ol>
             <p class="rules">
@@ -428,19 +428,32 @@ function leave(c) {
 }
 
 // ---------- 아이템 ----------
+// 아이템 종류: 빵 {k:'bun'} · 고기 {k:'patty', t: 구운 시간} · 요리 {k:'dish', bun, patty, plate}
+// 요리는 빵·구운 고기·접시를 순서 상관없이 합친 것. 접시만 있는 것도 요리(빈 접시)로 다룬다.
 function pattyState(t) { return t < COOK ? 'raw' : t < BURN ? 'cooked' : 'burnt'; }
-function plateReject(pl, it) {
-  if (it.k === 'bun') return pl.bun ? '접시에 빵이 이미 있어요' : null;
+const emptyPlate = () => ({ k: 'dish', bun: false, patty: false, plate: true });
+const isEmptyPlate = it => it.k === 'dish' && it.plate && !it.bun && !it.patty;
+function partsOf(it) {
+  if (it.k === 'bun') return { parts: { bun: true } };
   if (it.k === 'patty') {
     const st = pattyState(it.t);
-    if (st === 'raw') return '생고기는 그릴에 먼저 구워야 해요';
-    if (st === 'burnt') return '탄 고기는 쓰레기통에 버려요';
-    return pl.patty ? '접시에 고기가 이미 있어요' : null;
+    if (st === 'raw') return { err: '생고기는 그릴에 먼저 구워야 해요' };
+    if (st === 'burnt') return { err: '탄 고기는 쓰레기통에 버려요' };
+    return { parts: { patty: true } };
   }
-  return '접시끼리는 합칠 수 없어요';
+  return { parts: { bun: it.bun, patty: it.patty, plate: it.plate } };
 }
-function addToPlate(pl, it) {
-  if (it.k === 'bun') pl.bun = true; else if (it.k === 'patty') pl.patty = true;
+const PART_DUP = { bun: '빵이 이미 있어요', patty: '고기가 이미 있어요', plate: '접시가 이미 있어요' };
+function combine(a, b) {
+  const pa = partsOf(a), pb = partsOf(b);
+  if (pa.err) return { err: pa.err };
+  if (pb.err) return { err: pb.err };
+  const out = { k: 'dish', bun: false, patty: false, plate: false };
+  for (const key of ['bun', 'patty', 'plate']) {
+    if (pa.parts[key] && pb.parts[key]) return { err: PART_DUP[key] };
+    out[key] = !!(pa.parts[key] || pb.parts[key]);
+  }
+  return { item: out };
 }
 function fail(msg) { if (msg) toast(msg); P.shake = 0.25; SFX.fail(); }
 
@@ -449,43 +462,60 @@ function interact() {
   if (!t) return;
   const ch = t.ch;
   const h = P.hold;
-  if (ch === 'B' || ch === 'M') {
-    const it = ch === 'B' ? { k: 'bun' } : { k: 'patty', t: 0 };
-    if (!h) { P.hold = it; SFX.pick(); return; }
-    if (h.k === 'plate' && ch === 'B') {
-      const r = plateReject(h, it);
-      if (r) return fail(r);
-      addToPlate(h, it); SFX.pick(); return;
+  if (ch === 'B') {
+    if (!h) { P.hold = { k: 'bun' }; SFX.pick(); return; }
+    if (h.k === 'bun') { P.hold = null; SFX.place(); return; }        // 빵 보관함에 다시 넣기
+    const r = combine(h, { k: 'bun' });
+    if (r.err) return fail(r.err);
+    P.hold = r.item; SFX.pick(); return;
+  }
+  if (ch === 'M') {
+    if (!h) { P.hold = { k: 'patty', t: 0 }; SFX.pick(); return; }
+    if (h.k === 'patty') {
+      if (pattyState(h.t) === 'raw') { P.hold = null; SFX.place(); return; }  // 생고기 보관함에 다시 넣기
+      return fail('구운 고기는 보관함에 넣을 수 없어요');
     }
-    if (h.k === 'plate') return fail('생고기는 그릴에 먼저 구워야 해요');
-    return fail('손에 이미 들고 있어요');
+    return fail('생고기는 그릴에 먼저 구워야 해요');
   }
   if (ch === 'P') {
-    if (!h) { P.hold = { k: 'plate', bun: false, patty: false }; SFX.pick(); return; }
-    if (h.k === 'plate' && !h.bun && !h.patty) { P.hold = null; SFX.place(); return; }
-    return fail('손에 이미 들고 있어요');
+    if (!h) { P.hold = emptyPlate(); SFX.pick(); return; }
+    if (isEmptyPlate(h)) { P.hold = null; SFX.place(); return; }      // 빈 접시 다시 넣기
+    const r = combine(h, emptyPlate());
+    if (r.err) return fail(r.err);
+    P.hold = r.item; SFX.pick(); return;
   }
-  if (ch === 'C' || ch === 'G') {
+  if (ch === 'C') {
+    const onIt = t.item;
+    if (!h && onIt) { P.hold = onIt; t.item = null; SFX.pick(); return; }
+    if (h && !onIt) { t.item = h; P.hold = null; SFX.place(); return; }
+    if (h && onIt) {
+      const r = combine(h, onIt);
+      if (r.err) return fail(r.err);
+      // 작업대 위 물건에 접시가 있으면 결과를 작업대에 두고, 아니면 손에 든다
+      if (onIt.k === 'dish' && onIt.plate) { t.item = r.item; P.hold = null; SFX.place(); }
+      else { P.hold = r.item; t.item = null; SFX.pick(); }
+    }
+    return;
+  }
+  if (ch === 'G') {
     const onIt = t.item;
     if (!h && onIt) { P.hold = onIt; t.item = null; SFX.pick(); return; }
     if (h && !onIt) {
-      if (ch === 'G' && h.k !== 'patty') return fail('그릴에는 고기만 올릴 수 있어요');
+      if (h.k !== 'patty') return fail('그릴에는 고기만 올릴 수 있어요');
       t.item = h; P.hold = null; SFX.place(); return;
     }
     if (h && onIt) {
-      // 접시에 담을 수 있으면 담고, 아니면 손에 든 것과 자리를 바꾼다
-      if (h.k === 'plate' && !plateReject(h, onIt)) { addToPlate(h, onIt); t.item = null; SFX.pick(); return; }
-      if (onIt.k === 'plate' && !plateReject(onIt, h)) { addToPlate(onIt, h); P.hold = null; SFX.place(); return; }
-      if (ch === 'G' && h.k !== 'patty') {
-        return fail((h.k === 'plate' && plateReject(h, onIt)) || '그릴에는 고기만 올릴 수 있어요');
-      }
-      t.item = h; P.hold = onIt; SFX.pick(); return;
+      if (h.k === 'patty') return fail('그릴에 이미 고기가 있어요');
+      // 예: 빵을 들고 구운 고기와 상호작용하면 손에 버거가 들린다
+      const r = combine(h, onIt);
+      if (r.err) return fail(r.err);
+      P.hold = r.item; t.item = null; SFX.pick();
     }
     return;
   }
   if (ch === 'T') {
     if (!h) return;
-    if (h.k === 'plate') { h.bun = false; h.patty = false; } else P.hold = null;
+    P.hold = (h.k === 'dish' && h.plate) ? emptyPlate() : null;
     SFX.place(); return;
   }
   if (ch === 'K') {
@@ -494,7 +524,8 @@ function interact() {
     if (!c || c.state === 'out') return fail('기다리는 손님이 없어요');
     if (c.state === 'in') return fail('손님이 아직 자리에 앉지 않았어요');
     if (c.state === 'eat') return fail('손님이 먹고 있어요');
-    if (!h || h.k !== 'plate' || !h.bun || !h.patty) return fail('빵과 구운 고기를 접시에 담아 주세요');
+    if (!h || h.k !== 'dish' || !h.bun || !h.patty) return fail('빵과 구운 고기로 버거를 만들어 주세요');
+    if (!h.plate) return fail('버거를 접시에 담아 주세요');
     const tip = Math.round(TIP_MAX * Math.max(0, c.pat) / c.patMax);
     const earned = PRICE + tip;
     daySales += earned; run.total += earned;
@@ -790,8 +821,10 @@ function drawPatty(x, y, r, t) {
   }
 }
 function drawPlate(x, y, s, pl) {
-  circle(x, y, s * 0.34, '#f3f5f4', '#c9d3d2', Math.max(1, s * 0.03));
-  circle(x, y, s * 0.25, null, '#dde4e3', Math.max(1, s * 0.02));
+  if (pl.plate !== false) {
+    circle(x, y, s * 0.34, '#f3f5f4', '#c9d3d2', Math.max(1, s * 0.03));
+    circle(x, y, s * 0.25, null, '#dde4e3', Math.max(1, s * 0.02));
+  }
   if (pl.bun && pl.patty) {
     drawPatty(x, y, s * 0.24, COOK + 1);
     drawBun(x, y - s * 0.02, s * 0.2);
@@ -1051,7 +1084,7 @@ function draw() {
   // 먹는 중인 손님의 버거
   for (const s of seats) if (s.cust && s.cust.state === 'eat') {
     const k = Math.max(0, s.cust.eatT / EAT);
-    drawPlate(s.tx * T + T / 2, s.ty * T + T / 2, T * 0.9, { bun: k > 0.2, patty: k > 0.2 });
+    drawPlate(s.tx * T + T / 2, s.ty * T + T / 2, T * 0.9, { plate: true, bun: k > 0.2, patty: k > 0.2 });
   }
   const actors = customers.slice().sort((a, b) => a.y - b.y);
   for (const c of actors) if (c.y <= P.y) drawCustomer(c);
