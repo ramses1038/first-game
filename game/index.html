@@ -464,17 +464,13 @@ function interact() {
       t.item = h; P.hold = null; SFX.place(); return;
     }
     if (h && onIt) {
-      if (h.k === 'plate') {
-        const r = plateReject(h, onIt);
-        if (r) return fail(r);
-        addToPlate(h, onIt); t.item = null; SFX.pick(); return;
+      // 접시에 담을 수 있으면 담고, 아니면 손에 든 것과 자리를 바꾼다
+      if (h.k === 'plate' && !plateReject(h, onIt)) { addToPlate(h, onIt); t.item = null; SFX.pick(); return; }
+      if (onIt.k === 'plate' && !plateReject(onIt, h)) { addToPlate(onIt, h); P.hold = null; SFX.place(); return; }
+      if (ch === 'G' && h.k !== 'patty') {
+        return fail((h.k === 'plate' && plateReject(h, onIt)) || '그릴에는 고기만 올릴 수 있어요');
       }
-      if (onIt.k === 'plate') {
-        const r = plateReject(onIt, h);
-        if (r) return fail(r);
-        addToPlate(onIt, h); P.hold = null; SFX.place(); return;
-      }
-      return fail('자리가 차 있어요');
+      t.item = h; P.hold = onIt; SFX.pick(); return;
     }
     return;
   }
@@ -538,7 +534,15 @@ function interactPrep() {
     SFX.pick();
     return;
   }
-  if (t.ch !== '.' || t.x < 1 || t.x > KITCHEN_MAX_X) return fail('주방 바닥에만 놓을 수 있어요');
+  if (t.x < 1 || t.x > KITCHEN_MAX_X) return fail('주방 안에만 놓을 수 있어요');
+  if (MOVABLE.has(t.ch)) {
+    // 이미 기기가 있으면 들고 있는 기기와 자리를 바꾼다 (칸 수가 같아 길은 막히지 않는다)
+    const other = t.ch;
+    t.ch = P.carry; t.item = null; P.carry = other;
+    SFX.pick();
+    return;
+  }
+  if (t.ch !== '.') return fail('여기엔 놓을 수 없어요');
   t.ch = P.carry;
   // 놓을 칸에 몸이 걸쳐 있으면 살짝 뒤로 물러난다
   const ox = P.x, oy = P.y;
@@ -646,7 +650,8 @@ function findTarget() {
     const c = cell(cx + dx, cy + dy);
     if (!c) continue;
     if (phase === 'prep') {
-      if (P.carry ? (c.ch !== '.' || (dx === 0 && dy === 0) || c.x > KITCHEN_MAX_X) : !MOVABLE.has(c.ch) || c.x > KITCHEN_MAX_X) continue;
+      if (c.x > KITCHEN_MAX_X) continue;
+      if (P.carry ? !(MOVABLE.has(c.ch) || (c.ch === '.' && (dx || dy))) : !MOVABLE.has(c.ch)) continue;
     } else if (!INTERACT.has(c.ch)) continue;
     const vx = c.x + 0.5 - P.x, vy = c.y + 0.5 - P.y, d = Math.hypot(vx, vy);
     if (d > 1.35) continue;
