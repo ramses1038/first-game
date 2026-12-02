@@ -134,6 +134,7 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; }
             </ol>
             <p class="rules">
               <span>빨리 줄수록 팁이 커져요.</span><br>
+              접시는 <span>4개</span>뿐이에요. 손님이 남긴 접시는 개수대에서 버튼을 누르고 있으면 씻겨요.<br>
               화난 손님이 <span>2명</span>이 되면 폐업, <span>10일</span>을 버티면 클리어예요.
             </p>
           </div>
@@ -171,10 +172,10 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 
 // ---------- 맵 ----------
 // # 벽  . 바닥  B 빵 상자  M 고기 상자  P 접시  C 작업대  G 그릴  T 쓰레기통
-// K 손님 테이블  h 의자(손님 자리)  D 손님 출입문
+// S 개수대  K 손님 테이블  h 의자(손님 자리)  D 손님 출입문
 const MAP = [
   '################',
-  '#BCMCPCTC......#',
+  '#BCMCPSTC......#',
   '#G........Kh.Kh#',
   '#G......C......#',
   '#C..CC..C......D',
@@ -193,6 +194,10 @@ const TIP_MAX = 5;       // 최대 팁
 const SPEED = 3.6;       // 이동 속도 (칸/초)
 const DASH_SPEED = 11, DASH_TIME = 0.14, DASH_CD = 1.4;
 const EAT = 3;           // 손님이 먹는 시간
+const PLATES = 4;        // 처음 쓸 수 있는 접시 수
+const WASH = 2.5;        // 접시 한 개 설거지 시간 (버튼을 누르고 있는 동안만 진행)
+const QUEUE_DRAIN = 0.5; // 밖에서 기다릴 때 인내심이 줄어드는 속도 (실내 대비)
+const SEAT_RECOVER = 0.15; // 자리에 앉을 때 인내심 회복 (최대치 대비)
 const DAYS = 10, STRIKES = 2;
 const HQ_RATE = 10, CLEAR_BONUS = 50;  // 본사 돈 = 누적 매출 ÷ 10 + 클리어 보너스
 function dayCfg(d) {
@@ -217,8 +222,8 @@ let clock = 0;
 let best = loadBest();
 const IS_TOUCH = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
 const CUST_COLORS = ['#e99a6b', '#8fb8e8', '#c59be0', '#9ed38a', '#f0c96b', '#e88fae', '#7fd3c8'];
-const INTERACT = new Set(['B', 'M', 'P', 'C', 'G', 'T', 'K']);
-const MOVABLE = new Set(['B', 'M', 'P', 'C', 'G', 'T']);
+const INTERACT = new Set(['B', 'M', 'P', 'C', 'G', 'T', 'S', 'K']);
+const MOVABLE = new Set(['B', 'M', 'P', 'C', 'G', 'T', 'S']);
 const KITCHEN_MAX_X = 7;   // 0~7열이 주방. 8열 칸막이와 홀은 고정
 const isActive = () => phase === 'play' || phase === 'prep';
 
@@ -244,9 +249,12 @@ function buildGrid() {
 // 진행 저장: 하루가 시작될 때(준비 시간)와 하루가 끝났을 때 이 기기 브라우저에 저장한다.
 // 영업 도중에 끄면 그날 준비 시간부터 다시 시작한다.
 const SAVE_KEY = 'kitchen-run';
-const LAYOUT_CHARS = /^[#.BMPCGTKhD]+$/;
+const LAYOUT_CHARS = /^[#.BMPCGTSKhD]+$/;
 function validLayout(l) {
-  return Array.isArray(l) && l.length === ROWS && l.every(r => typeof r === 'string' && r.length === COLS && LAYOUT_CHARS.test(r));
+  if (!(Array.isArray(l) && l.length === ROWS && l.every(r => typeof r === 'string' && r.length === COLS && LAYOUT_CHARS.test(r)))) return false;
+  const all = l.join('');
+  const count = ch => all.split(ch).length - 1;
+  return count('P') === 1 && count('S') === 1;   // 개수대가 없는 예전 저장은 버린다
 }
 function loadRun() {
   try {
@@ -341,8 +349,11 @@ function newRun() {
   day = 1;
   startDay();
 }
+let rackPlates = PLATES;   // 접시 진열대에 쌓인 깨끗한 접시 수
+let actHeld = false;       // 집기 버튼을 누르고 있는지 (설거지용)
 function startDay() {
-  for (const row of grid) for (const c of row) c.item = null;
+  for (const row of grid) for (const c of row) c.item = null;   // 테이블의 더러운 접시, 개수대 접시도 정리
+  rackPlates = PLATES;                                          // 하루가 시작되면 접시는 모두 깨끗하게
   for (const s of seats) s.cust = null;
   P = newPlayer();
   customers = []; floats = [];
@@ -458,21 +469,36 @@ function stepPath(c, dt, speed) {
 }
 
 // ---------- 손님 ----------
-function spawnCustomer(seat) {
+// 손님은 도착하면 일단 밖에서 줄을 선다. 빈 자리(손님이 없고 테이블이 깨끗한 자리)가 나면 들어온다.
+// 인내심은 하나를 계속 이어서 쓴다: 밖에서는 천천히 줄고, 자리에 앉으면 조금 회복된 뒤 원래 속도로 준다.
+function spawnCustomer() {
   const c = {
-    x: door.x + 0.5, y: door.y + 0.5, path: bfs(door.x, door.y, seat.x, seat.y),
-    state: 'in', seat, pat: cfg.patience, patMax: cfg.patience,
+    x: door.x + 0.5, y: door.y + 0.5, path: [], state: 'queue', seat: null,
+    pat: cfg.patience, patMax: cfg.patience,
     color: CUST_COLORS[Math.floor(Math.random() * CUST_COLORS.length)], angry: false, bob: Math.random() * 6,
   };
-  seat.cust = c;
   dayMax += PRICE + TIP_MAX;
   customers.push(c);
   SFX.door();
+}
+const seatFree = s => !s.cust && !cell(s.tx, s.ty).item;
+function seatCustomer(c, seat) {
+  c.seat = seat; seat.cust = c;
+  c.state = 'in';
+  c.x = door.x + 0.5; c.y = door.y + 0.5;
+  c.path = bfs(door.x, door.y, seat.x, seat.y);
 }
 function leave(c) {
   c.state = 'out';
   c.seat.cust = null;
   c.path = bfs(c.seat.x, c.seat.y, door.x, door.y);
+}
+function angerCustomer(c) {
+  c.angry = true;
+  run.strikes++;
+  addFloat(c.x, c.y - 0.4, '화났어요!', '#e4583f');
+  toast(run.strikes >= STRIKES ? '화난 손님 2명… 폐업이에요' : `화난 손님 ${run.strikes}/${STRIKES}명! 한 명 더 나가면 폐업이에요`, 2.6);
+  SFX.angry();
 }
 
 // ---------- 아이템 ----------
@@ -482,6 +508,7 @@ function pattyState(t) { return t < COOK ? 'raw' : t < BURN ? 'cooked' : 'burnt'
 const emptyPlate = () => ({ k: 'dish', bun: false, patty: false, plate: true });
 const isEmptyPlate = it => it.k === 'dish' && it.plate && !it.bun && !it.patty;
 function partsOf(it) {
+  if (it.k === 'dirty') return { err: '더러운 접시는 설거지해야 해요' };
   if (it.k === 'bun') return { parts: { bun: true } };
   if (it.k === 'patty') {
     const st = pattyState(it.t);
@@ -526,11 +553,29 @@ function interact() {
     return fail('생고기는 그릴에 먼저 구워야 해요');
   }
   if (ch === 'P') {
-    if (!h) { P.hold = emptyPlate(); SFX.pick(); return; }
-    if (isEmptyPlate(h)) { P.hold = null; SFX.place(); return; }      // 빈 접시 다시 넣기
+    // 접시 진열대: 깨끗한 빈 접시만 겹쳐 둘 수 있다. 다른 물건은 올릴 수 없다.
+    if (h && isEmptyPlate(h)) { rackPlates++; P.hold = null; SFX.place(); return; }
+    if (h && h.k === 'dirty') return fail('더러운 접시는 설거지해야 해요');
+    if (rackPlates <= 0) return fail(h ? '접시 진열대에는 접시만 놓을 수 있어요' : '접시가 없어요. 설거지를 해 주세요');
+    if (!h) { rackPlates--; P.hold = emptyPlate(); SFX.pick(); return; }
     const r = combine(h, emptyPlate());
     if (r.err) return fail(r.err);
-    P.hold = r.item; SFX.pick(); return;
+    rackPlates--; P.hold = r.item; SFX.pick(); return;
+  }
+  if (ch === 'S') {
+    // 개수대: 접시 1개만. 더러운 접시를 넣고, 빈손으로 버튼을 누르고 있으면 설거지. 씻은 접시는 직접 꺼낸다.
+    const onIt = t.item;
+    if (!onIt) {
+      if (!h) return;
+      if (h.k !== 'dirty') return fail('개수대에는 더러운 접시만 넣을 수 있어요');
+      t.item = h; P.hold = null; SFX.place(); return;
+    }
+    if (onIt.k === 'dirty') {
+      if (h) return fail(h.k === 'dirty' ? '개수대에는 접시를 1개만 넣을 수 있어요' : '손을 비우고 버튼을 누르고 있으면 설거지해요');
+      return;   // 누르고 있는 동안 update에서 설거지가 진행된다
+    }
+    if (!h) { P.hold = onIt; t.item = null; SFX.pick(); return; }
+    return fail('개수대가 차 있어요. 씻은 접시를 먼저 꺼내 주세요');
   }
   if (ch === 'C') {
     const onIt = t.item;
@@ -562,12 +607,17 @@ function interact() {
   }
   if (ch === 'T') {
     if (!h) return;
-    P.hold = (h.k === 'dish' && h.plate) ? emptyPlate() : null;
+    if (h.k === 'dirty' || isEmptyPlate(h)) return fail('접시는 버릴 수 없어요');
+    P.hold = (h.k === 'dish' && h.plate) ? emptyPlate() : null;   // 음식만 버리고 접시는 손에 남는다
     SFX.place(); return;
   }
   if (ch === 'K') {
     const seat = seats.find(s => s.tx === t.x && s.ty === t.y);
     const c = seat && seat.cust;
+    if (t.item && t.item.k === 'dirty') {
+      if (h) return fail('손을 비워야 접시를 치울 수 있어요');
+      P.hold = t.item; t.item = null; SFX.pick(); return;
+    }
     if (!c || c.state === 'out') return fail('기다리는 손님이 없어요');
     if (c.state === 'in') return fail('손님이 아직 자리에 앉지 않았어요');
     if (c.state === 'eat') return fail('손님이 먹고 있어요');
@@ -656,14 +706,17 @@ function tryDash() {
 window.addEventListener('keydown', e => {
   if (!isActive()) return;
   const k = e.code;
-  if (['Space', 'KeyE', 'KeyJ'].includes(k)) { if (!e.repeat) act(); e.preventDefault(); return; }
+  if (['Space', 'KeyE', 'KeyJ'].includes(k)) { if (!e.repeat) { actHeld = true; act(); } e.preventDefault(); return; }
   if (k === 'Enter' && phase === 'prep') { beginService(); e.preventDefault(); return; }
   if (['ShiftLeft', 'ShiftRight', 'KeyK', 'KeyL'].includes(k)) { if (!e.repeat) tryDash(); e.preventDefault(); return; }
   keys.add(k);
   if (k.startsWith('Arrow')) e.preventDefault();
 });
-window.addEventListener('keyup', e => keys.delete(e.code));
-window.addEventListener('blur', () => keys.clear());
+window.addEventListener('keyup', e => {
+  keys.delete(e.code);
+  if (['Space', 'KeyE', 'KeyJ'].includes(e.code)) actHeld = false;
+});
+window.addEventListener('blur', () => { keys.clear(); actHeld = false; });
 
 function localPoint(e) {
   const r = cv.getBoundingClientRect();
@@ -690,15 +743,15 @@ const endJoy = e => { if (e.pointerId === joy.id) joy.id = null; };
 cv.addEventListener('pointerup', endJoy);
 cv.addEventListener('pointercancel', endJoy);
 
-function bindTouchBtn(el, fn) {
+function bindTouchBtn(el, fn, onUp) {
   el.addEventListener('pointerdown', e => { e.preventDefault(); el.classList.add('down'); fn(); });
-  const up = () => el.classList.remove('down');
+  const up = () => { el.classList.remove('down'); if (onUp) onUp(); };
   el.addEventListener('pointerup', up);
   el.addEventListener('pointercancel', up);
   el.addEventListener('pointerleave', up);
   el.addEventListener('contextmenu', e => e.preventDefault());
 }
-bindTouchBtn(document.getElementById('btnAct'), () => { if (isActive()) act(); });
+bindTouchBtn(document.getElementById('btnAct'), () => { if (isActive()) { actHeld = true; act(); } }, () => { actHeld = false; });
 bindTouchBtn(document.getElementById('btnDash'), tryDash);
 
 function readInput() {
@@ -782,37 +835,50 @@ function update(dt) {
     if (before < BURN && c.item.t >= BURN) { SFX.burn(); addFloat(c.x + 0.5, c.y + 0.3, '탔어요', '#e4583f'); }
   }
 
+  // 설거지: 개수대를 보고 빈손으로 버튼을 누르고 있는 동안만 진행. 진행률은 접시에 남는다.
+  if (actHeld && target && target.ch === 'S' && !P.hold && target.item && target.item.k === 'dirty') {
+    target.item.w = (target.item.w || 0) + dt / WASH;
+    if (target.item.w >= 1) { target.item = emptyPlate(); SFX.ding(); addFloat(target.x + 0.5, target.y + 0.3, '깨끗해요!', '#7fd3b4'); }
+  }
+
   // 손님 등장
   if (spawned < cfg.n) {
     spawnT -= dt;
     if (spawnT <= 0) {
-      const free = seats.filter(s => !s.cust);
-      if (free.length) {
-        spawnCustomer(free[Math.floor(Math.random() * free.length)]);
-        spawned++;
-        spawnT = cfg.interval * (0.75 + Math.random() * 0.5);
-      }
+      spawnCustomer();
+      spawned++;
+      spawnT = cfg.interval * (0.75 + Math.random() * 0.5);
     }
+  }
+
+  // 줄 선 손님을 빈 자리로 (먼저 온 순서대로)
+  for (const c of customers) {
+    if (c.state !== 'queue') continue;
+    const free = seats.filter(seatFree);
+    if (!free.length) break;
+    seatCustomer(c, free[Math.floor(Math.random() * free.length)]);
   }
 
   // 손님
   for (const c of customers) {
     c.bob += dt * 6;
-    if (c.state === 'in') {
-      if (stepPath(c, dt, 2.6)) c.state = 'wait';
+    if (c.state === 'queue') {
+      c.pat -= dt * QUEUE_DRAIN;
+      if (c.pat <= 0 && run.strikes < STRIKES) { angerCustomer(c); c.gone = true; }
+    } else if (c.state === 'in') {
+      if (stepPath(c, dt, 2.6)) {
+        c.state = 'wait';
+        c.pat = Math.min(c.patMax, c.pat + c.patMax * SEAT_RECOVER);
+      }
     } else if (c.state === 'wait') {
       c.pat -= dt;
-      if (c.pat <= 0 && run.strikes < STRIKES) {
-        c.angry = true;
-        run.strikes++;
-        addFloat(c.x, c.y - 0.4, '화났어요!', '#e4583f');
-        toast(run.strikes >= STRIKES ? '화난 손님 2명… 폐업이에요' : `화난 손님 ${run.strikes}/${STRIKES}명! 한 명 더 나가면 폐업이에요`, 2.6);
-        SFX.angry();
-        leave(c);
-      }
+      if (c.pat <= 0 && run.strikes < STRIKES) { angerCustomer(c); leave(c); }
     } else if (c.state === 'eat') {
       c.eatT -= dt;
-      if (c.eatT <= 0) leave(c);
+      if (c.eatT <= 0) {
+        cell(c.seat.tx, c.seat.ty).item = { k: 'dirty' };   // 다 먹으면 더러운 접시를 남기고 떠난다
+        leave(c);
+      }
     } else if (c.state === 'out') {
       if (stepPath(c, dt, c.angry ? 3.4 : 2.6)) c.gone = true;
     }
@@ -879,8 +945,17 @@ function drawPlate(x, y, s, pl) {
   } else if (pl.patty) drawPatty(x, y, s * 0.21, COOK + 1);
   else if (pl.bun) drawBun(x, y, s * 0.2);
 }
+function drawDirty(x, y, s) {
+  circle(x, y, s * 0.34, '#d9d6c8', '#a8a493', Math.max(1, s * 0.03));
+  circle(x, y, s * 0.25, null, '#c4bfac', Math.max(1, s * 0.02));
+  ctx.fillStyle = 'rgba(120, 80, 40, 0.55)';
+  for (const [a, d, r] of [[0.5, 0.5, 0.07], [2.4, 0.35, 0.05], [4.2, 0.55, 0.06], [5.6, 0.2, 0.04]]) {
+    ctx.beginPath(); ctx.arc(x + Math.cos(a) * s * 0.25 * d, y + Math.sin(a) * s * 0.25 * d, s * r, 0, Math.PI * 2); ctx.fill();
+  }
+}
 function drawItem(it, x, y, s) {
-  if (it.k === 'bun') drawBun(x, y, s * 0.22);
+  if (it.k === 'dirty') drawDirty(x, y, s);
+  else if (it.k === 'bun') drawBun(x, y, s * 0.22);
   else if (it.k === 'patty') drawPatty(x, y, s * 0.22, it.t);
   else drawPlate(x, y, s, it);
 }
@@ -925,9 +1000,21 @@ function drawTile(c) {
       if (ch === 'B') drawBun(cx, cy + T * 0.08, T * 0.2); else drawPatty(cx, cy + T * 0.08, T * 0.2, 0);
       break;
     }
-    case 'P':
+    case 'P': {
+      // 접시 진열대: 작업대와 다르게 나무 선반 + 칸막이. 실제 접시 수만큼 겹쳐 그린다.
+      ctx.fillStyle = '#5c4a3a'; rr(px + 1, py + 2, T - 2, T - 3, T * 0.12); ctx.fill();
+      ctx.fillStyle = '#8b7158'; rr(px + 2, py + 1, T - 4, T - 6, T * 0.1); ctx.fill();
+      ctx.strokeStyle = '#6b5643'; ctx.lineWidth = 2;
+      for (let i = 1; i < 4; i++) { ctx.beginPath(); ctx.moveTo(px + i * T / 4, py + 4); ctx.lineTo(px + i * T / 4, py + T - 8); ctx.stroke(); }
+      for (let i = 0; i < rackPlates; i++) circle(cx, cy + T * 0.08 - i * T * 0.055, T * 0.3, '#f3f5f4', '#c9d3d2', 1.5);
+      break;
+    }
+    case 'S':
+      // 개수대: 작업대 위에 물이 담긴 사각 싱크
       drawCounterBase(px, py);
-      for (let i = 0; i < 3; i++) circle(cx, cy + T * 0.06 - i * T * 0.06, T * 0.3, '#f3f5f4', '#c9d3d2', 1.5);
+      ctx.fillStyle = '#5f7377'; rr(px + T * 0.14, py + T * 0.12, T * 0.72, T * 0.66, T * 0.12); ctx.fill();
+      ctx.fillStyle = '#7fb9cf'; rr(px + T * 0.18, py + T * 0.16, T * 0.64, T * 0.58, T * 0.1); ctx.fill();
+      ctx.fillStyle = '#8a9a9d'; ctx.fillRect(px + T * 0.46, py + T * 0.02, T * 0.08, T * 0.14);
       break;
     case 'T':
       drawCounterBase(px, py);
@@ -992,7 +1079,24 @@ function drawGrillState(c) {
   ctx.lineCap = 'butt';
 }
 
+function drawQueue() {
+  // 밖에서 기다리는 손님: 입구 위쪽 벽에 인원 수와 가장 급한 손님의 인내심 바
+  const q = customers.filter(c => c.state === 'queue');
+  if (!q.length) return;
+  const x = door.x * T + T / 2, y = (door.y - 1) * T + T / 2;
+  circle(x, y - T * 0.08, T * 0.26, q.some(c => c.pat / c.patMax < 0.3) ? '#e4583f' : q[0].color, 'rgba(0,0,0,0.4)', 2);
+  ctx.fillStyle = '#1d1a19'; ctx.font = `${Math.max(12, T * 0.32)}px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(String(q.length), x, y - T * 0.06);
+  const ratio = Math.max(0, Math.min(...q.map(c => c.pat / c.patMax)));
+  const pw = T * 0.8, ph = T * 0.1, bx = x - pw / 2, by = y + T * 0.26;
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; rr(bx - 1, by - 1, pw + 2, ph + 2, ph / 2); ctx.fill();
+  ctx.fillStyle = ratio > 0.5 ? '#7fd3b4' : ratio > 0.25 ? '#f2b33d' : '#e4583f';
+  if (ratio > 0) { rr(bx, by, Math.max(ph, pw * ratio), ph, ph / 2); ctx.fill(); }
+  ctx.fillStyle = '#a9bab4'; ctx.font = `${Math.max(10, T * 0.22)}px ${FONT}`;
+  ctx.fillText('대기', x, y - T * 0.46);
+}
 function drawCustomer(c) {
+  if (c.state === 'queue') return;
   const x = c.x * T, y = c.y * T;
   const walking = c.state === 'in' || c.state === 'out';
   const bob = walking ? Math.sin(c.bob * 1.6) * T * 0.03 : 0;
@@ -1128,7 +1232,15 @@ function draw() {
   for (const row of grid) for (const c of row) {
     if (c.item) drawItem(c.item, c.x * T + T / 2, c.y * T + T / 2 - 1, T);
     if (c.ch === 'G') drawGrillState(c);
+    if (c.ch === 'S' && c.item && c.item.k === 'dirty' && c.item.w > 0) {
+      const cx = c.x * T + T / 2, cy = c.y * T + T / 2;
+      ctx.lineWidth = Math.max(3, T * 0.08); ctx.lineCap = 'round';
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.beginPath(); ctx.arc(cx, cy, T * 0.4, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = '#7fb9cf'; ctx.beginPath(); ctx.arc(cx, cy, T * 0.4, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * c.item.w); ctx.stroke();
+      ctx.lineCap = 'butt';
+    }
   }
+  drawQueue();
   // 먹는 중인 손님의 버거
   for (const s of seats) if (s.cust && s.cust.state === 'eat') {
     const k = Math.max(0, s.cust.eatT / EAT);
