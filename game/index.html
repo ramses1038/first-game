@@ -60,6 +60,9 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   padding: 12px 22px; margin-top: 14px; cursor: pointer; box-shadow: 0 4px 0 #b9801c; width: 100%;
 }
 .btn:active { transform: translateY(3px); box-shadow: 0 1px 0 #b9801c; }
+.btn.secondary { background: transparent; color: var(--paper); border: 2px solid var(--panel-line); box-shadow: none; font-size: 17px; padding: 9px 18px; margin-top: 10px; }
+.btn.secondary.warn { border-color: var(--tomato); color: var(--tomato); }
+.btn small { display: block; font-size: 13px; opacity: .8; margin-top: 2px; }
 .btn:focus-visible { outline: 3px solid var(--paper); outline-offset: 3px; }
 .keys { margin: 10px 0 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
 
@@ -116,6 +119,7 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; }
           <div>
             <h1>오늘의 주방</h1>
             <p class="sub">버거 가게 · 10일 버티기 · 첫 플레이 버전</p>
+            <button class="btn" id="btnContinue" hidden></button>
             <button class="btn" id="btnStart">영업 시작</button>
             <p class="keys" id="keysHint"></p>
           </div>
@@ -152,14 +156,6 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; }
         <dl class="stats" id="endStats"></dl>
         <p class="note">본사와 상점은 다음 버전에서 열려요. 지금은 받을 본사 돈만 미리 보여줘요.</p>
         <button class="btn" id="btnRestart">다시 시작</button>
-      </div>
-    </div>
-
-    <div class="overlay" id="scrResume" hidden>
-      <div class="panel" style="max-width:420px">
-        <h2 id="resumeTitle"></h2>
-        <p class="sub">게임이 새 버전으로 바뀌었어요. 이 날을 처음부터 다시 영업해요.</p>
-        <button class="btn" id="btnResume">이어서 영업 시작</button>
       </div>
     </div>
 
@@ -242,7 +238,54 @@ function buildGrid() {
   }
 }
 
-// ---------- 저장 (최고 기록만) ----------
+// ---------- 저장 ----------
+// 진행 저장: 하루가 시작될 때(준비 시간)와 하루가 끝났을 때 이 기기 브라우저에 저장한다.
+// 영업 도중에 끄면 그날 준비 시간부터 다시 시작한다.
+const SAVE_KEY = 'kitchen-run';
+const LAYOUT_CHARS = /^[#.BMPCGTKhD]+$/;
+function validLayout(l) {
+  return Array.isArray(l) && l.length === ROWS && l.every(r => typeof r === 'string' && r.length === COLS && LAYOUT_CHARS.test(r));
+}
+function loadRun() {
+  try {
+    const d = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+    if (!d || d.v !== 1 || !(d.day >= 1 && d.day <= DAYS + 1) || !validLayout(d.layout)) return null;
+    return d;
+  } catch (e) { return null; }
+}
+function saveRun(saveDay) {
+  if (!run || (P && P.carry)) return;
+  const d = { v: 1, day: saveDay, total: run.total, strikes: run.strikes, layout: grid.map(r => r.map(c => c.ch).join('')) };
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify(d)); } catch (e) {}
+}
+function clearRun() { try { localStorage.removeItem(SAVE_KEY); } catch (e) {} }
+function continueRun(d) {
+  buildGrid();
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) grid[y][x].ch = d.layout[y][x];
+  run = { total: d.total | 0, strikes: Math.min(STRIKES - 1, d.strikes | 0) };
+  if (d.day > DAYS) { day = DAYS; endRun(true); return; }   // 10일차를 마친 뒤 결과 화면 전에 꺼진 경우
+  day = d.day;
+  startDay();
+}
+let confirmNew = false;
+function updateTitle() {
+  const d = loadRun();
+  const cont = document.getElementById('btnContinue');
+  const st = document.getElementById('btnStart');
+  confirmNew = false;
+  st.classList.remove('warn');
+  if (d) {
+    cont.hidden = false;
+    cont.innerHTML = d.day > DAYS ? '이어하기<small>10일 영업 완료 · 결과 보기</small>'
+      : `이어하기<small>${d.day}일차 · 누적 매출 ${d.total} · 화난 손님 ${d.strikes}/${STRIKES}</small>`;
+    st.textContent = '새로 시작';
+    st.classList.add('secondary');
+  } else {
+    cont.hidden = true;
+    st.textContent = '영업 시작';
+    st.classList.remove('secondary');
+  }
+}
 function loadBest() {
   try { return JSON.parse(localStorage.getItem('kitchen-best') || 'null') || { total: 0, days: 0 }; }
   catch (e) { return { total: 0, days: 0 }; }
@@ -290,6 +333,7 @@ function addFloat(x, y, text, color) { floats.push({ x, y, text, color, t: 0 });
 
 // ---------- 판/하루 진행 ----------
 function newRun() {
+  clearRun();
   buildGrid();
   run = { total: 0, strikes: 0 };
   day = 1;
@@ -303,6 +347,7 @@ function startDay() {
   cfg = dayCfg(day);
   spawned = 0; spawnT = 1.5; daySales = 0; dayMax = 0; endDelay = null;
   setPhase('prep');
+  saveRun(day);
   toast('준비 시간: 주방 기기를 집어서 옮길 수 있어요', 3.2);
 }
 function newPlayer() {
@@ -324,7 +369,6 @@ function setPhase(p) {
   document.getElementById('scrTitle').hidden = p !== 'title';
   document.getElementById('scrDay').hidden = p !== 'summary';
   document.getElementById('scrEnd').hidden = p !== 'end';
-  document.getElementById('scrResume').hidden = p !== 'resume';
   const showBtns = IS_TOUCH && (p === 'play' || p === 'prep');
   document.getElementById('btnOpen').hidden = p !== 'prep';
   document.getElementById('btnAct').hidden = !showBtns;
@@ -350,6 +394,7 @@ function endDay() {
     <dt>화난 손님</dt><dd class="${run.strikes ? 'bad' : ''}">${run.strikes} / ${STRIKES}</dd>`;
   document.getElementById('btnNext').textContent = last ? '결과 보기' : `${day + 1}일차 영업 시작`;
   setPhase('summary');
+  saveRun(day + 1);
   SFX.ding();
 }
 function endRun(clear) {
@@ -372,6 +417,7 @@ function endRun(clear) {
     <dt>클리어 보너스</dt><dd>${clear ? '+' + CLEAR_BONUS : '없음'}</dd>
     <dt>받을 본사 돈</dt><dd class="good">${hq}</dd>
     <dt>최고 기록</dt><dd>${best.days}일 · 매출 ${best.total}</dd>`;
+  clearRun();
   setPhase('end');
   if (clear) SFX.coin(); else SFX.angry();
 }
@@ -592,6 +638,7 @@ function interactPrep() {
     return fail('길이 막혀요. 다른 곳에 놓아 주세요');
   }
   P.carry = null;
+  saveRun(day);
   SFX.place();
 }
 
@@ -1124,47 +1171,41 @@ function frame(now) {
 document.getElementById('keysHint').textContent = IS_TOUCH
   ? '왼쪽 화면을 끌어서 이동 · 오른쪽 아래 버튼으로 집기/놓기와 대시'
   : '이동 WASD·방향키 · 집기/놓기 Space·E · 대시 Shift';
-document.getElementById('btnStart').addEventListener('click', () => { initAudio(); newRun(); });
+document.getElementById('btnStart').addEventListener('click', () => {
+  initAudio();
+  const st = document.getElementById('btnStart');
+  if (loadRun() && !confirmNew) {
+    confirmNew = true;
+    st.textContent = '저장된 진행이 지워져요. 한 번 더 누르면 새로 시작';
+    st.classList.add('warn');
+    return;
+  }
+  newRun();
+});
+document.getElementById('btnContinue').addEventListener('click', () => {
+  initAudio();
+  const d = loadRun();
+  if (d) continueRun(d); else updateTitle();
+});
 document.getElementById('btnNext').addEventListener('click', () => {
   if (day >= DAYS) { endRun(true); return; }
   day++; startDay();
 });
 document.getElementById('btnOpen').addEventListener('click', beginService);
 document.getElementById('btnRestart').addEventListener('click', () => { initAudio(); newRun(); });
-document.getElementById('btnResume').addEventListener('click', () => { initAudio(); startDay(); });
 
 // ---------- 시작 ----------
-function start(data) {
+function start() {
   resize();
   buildGrid();
-  const saved = data && data.run;
-  if (saved && Array.isArray(saved.layout) && saved.layout.length === ROWS &&
-      saved.layout.every(r => typeof r === 'string' && r.length === COLS)) {
-    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) grid[y][x].ch = saved.layout[y][x];
-  }
   P = newPlayer();
-  if (saved && saved.day >= 1 && saved.day <= DAYS) {
-    run = { total: saved.total | 0, strikes: saved.strikes | 0 };
-    day = saved.day;
-    cfg = dayCfg(day);
-    document.getElementById('resumeTitle').textContent = `${day}일차부터 이어하기`;
-    setPhase('resume');
-  } else {
-    setPhase('title');
-  }
+  updateTitle();
+  setPhase('title');
   if (document.fonts && document.fonts.load) document.fonts.load(`20px "Jua"`).catch(() => {});
   requestAnimationFrame(frame);
 }
+// 진행은 브라우저 저장소에 남으므로, 새 버전이 올라와도 시작 화면의 '이어하기'로 이어서 할 수 있다
 const hot = window.claude && window.claude.hot;
-if (hot && hot.snapshot) {
-  hot.snapshot(() => ({
-    run: run && (phase === 'play' || phase === 'prep' || phase === 'summary' || phase === 'resume')
-      ? {
-          total: run.total, strikes: run.strikes, day: phase === 'summary' ? Math.min(DAYS, day + 1) : day,
-          layout: P && P.carry ? null : grid.map(r => r.map(c => c.ch).join('')),
-        } : null,
-  }));
-}
-if (hot && hot.ready) hot.ready(start); else start((hot && hot.data) || {});
+if (hot && hot.ready) hot.ready(start); else start();
 })();
 </script>
